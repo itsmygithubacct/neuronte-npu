@@ -69,7 +69,8 @@ struct tile {
     int x, y, w, h;
     char file[256];
     uint32_t masks[NMASK];
-    neuronte *cpu;
+    const neuronte *cpu;
+    int cpu_borrowed; /* options.cpu_net: not ours to close */
 };
 
 struct block {
@@ -93,6 +94,7 @@ struct neuronte_npu {
     float *in_f32;  /* NCHW float input for rknn_inputs_set */
     float *out_f32; /* NCHW float output from rknn_outputs_get */
     rknn_tensor_attr in_attr, out_attr; /* native attributes, zero-copy mode */
+    rknn_tensor_attr out_ix;  /* out_attr as native_index must read it (see index_output) */
     rknn_tensor_mem *in_mem, *out_mem;
     int code_index;
     /* position term as a second input, filled once at open (graph "input" form) */
@@ -431,6 +433,43 @@ static size_t native_index(const rknn_tensor_attr *a, int c, int h, int w)
     }
 }
 
+/* Whether native_index(a, c, h, w) stays inside the tensor for every c < nc,
+ * h < nh, w < nw. The compiler chooses the native shape, so check it: a shape
+ * we did not expect would otherwise be read past its end. */
+static int native_fits(const rknn_tensor_attr *a, int nc, int nh, int nw)
+{
+    size_t c = (size_t)nc, h = (size_t)nh, w = (size_t)nw, size, n;
+    int ok;
+    if (nc < 1 || nh < 1 || nw < 1)
+        return 0;
+    if (a->fmt == RKNN_TENSOR_NC1HWC2)
+        ok = (size_t)a->dims[1] * a->dims[4] >= c && a->dims[2] == h && a->dims[3] >= w;
+    else if (a->fmt == RKNN_TENSOR_NHWC)
+        ok = a->dims[1] == h && a->dims[2] >= w && a->dims[3] >= c;
+    else
+        ok = a->dims[1] >= c && a->dims[2] == h && a->dims[3] >= w;
+    size = a->type == RKNN_TENSOR_FLOAT32 ? 4 : a->type == RKNN_TENSOR_FLOAT16 ? 2 : 1;
+    n = a->size_with_stride / size;
+    /* the largest index is at the last h and w, in the last whole C2 group */
+    return ok && native_index(a, nc - 1, nh - 1, nw - 1) < n &&
+           (a->fmt != RKNN_TENSOR_NC1HWC2 || nc < (int)a->dims[4] ||
+            native_index(a, (nc / (int)a->dims[4]) * (int)a->dims[4] - 1, nh - 1, nw - 1) < n);
+}
+
+/* Set out_ix, the output layout to index. For some cell and batch sizes the
+ * compiler drops the final reshape and lays a one-channel [B, P] output out as
+ * one row of B * P (rounded up); the glyphs are then P elements apart. */
+static int index_output(const rknn_tensor_attr *a, rknn_tensor_attr *ix, int nc, int nh, int nw)
+{
+    *ix = *a;
+    if (a->fmt == RKNN_TENSOR_NC1HWC2 && nc == 1 && nh > 1 && a->dims[2] == 1 &&
+        a->dims[3] >= (size_t)nh * (size_t)nw) {
+        ix->dims[2] = (uint32_t)nh;
+        ix->dims[3] = ix->w_stride = (uint32_t)nw;
+    }
+    return native_fits(ix, nc, nh, nw);
+}
+
 static int native_supported(const rknn_tensor_attr *a)
 {
     if (a->type == RKNN_TENSOR_INT8) /* quantized models: affine, native NC1HWC2 only */
@@ -582,7 +621,7 @@ static rknn_tensor_mem *new_input_mem(neuronte_npu *n)
  * exactly once. */
 static void build_asm_table(neuronte_npu *n)
 {
-    const rknn_tensor_attr *a = &n->out_attr;
+    const rknn_tensor_attr *a = &n->out_ix;
     size_t plane = (size_t)n->cell_w * (size_t)n->cell_h, q;
     uint32_t *off = malloc(plane * sizeof *off);
     unsigned char *seen = calloc(plane, 1);
@@ -711,6 +750,14 @@ static int open_rknn(neuronte_npu *n, const struct neuronte_npu_options *o, char
             say(err, err_len, "quantized (int8) models are supported only in the host layer-1 form");
             return -1;
         }
+        if (!native_fits(&n->in_attr, n->l1_file[0] ? n->l1_rows : n->in_c, n->batch, n->l1_file[0] ? n->l1_m : 1) ||
+            !index_output(&n->out_attr, &n->out_ix, n->out_c, n->batch, n->out_p)) {
+            say(err, err_len, "native tensor shape not supported (input %u %u %u %u %u, output %u %u %u %u %u)",
+                n->in_attr.dims[0], n->in_attr.dims[1], n->in_attr.dims[2], n->in_attr.dims[3], n->in_attr.dims[4],
+                n->out_attr.dims[0], n->out_attr.dims[1], n->out_attr.dims[2], n->out_attr.dims[3],
+                n->out_attr.dims[4]);
+            return -1;
+        }
         n->in_mem = new_input_mem(n);
         n->out_mem = n->api.create_mem(n->ctx, n->out_attr.size_with_stride);
         if (n->l1_file[0] && !(o->flags & NEURONTE_NPU_NO_PIPELINE))
@@ -781,10 +828,17 @@ static int open_cpu(neuronte_npu *n, const struct neuronte_npu_options *o, char 
     for (i = 0; i < n->ntiles; i++) {
         char path[PATH_MAX];
         int rc;
-        snprintf(path, sizeof path, "%s/%s", o->model_dir ? o->model_dir : ".", n->tiles[i].file);
-        if ((rc = neuronte_open_file(path, &n->tiles[i].cpu))) {
-            say(err, err_len, "cannot open CPU network %s (%d)", path, rc);
-            return -1;
+        if (o->cpu_net) {
+            n->tiles[i].cpu = o->cpu_net;
+            n->tiles[i].cpu_borrowed = 1;
+        } else {
+            neuronte *net = NULL;
+            snprintf(path, sizeof path, "%s/%s", o->model_dir ? o->model_dir : ".", n->tiles[i].file);
+            if ((rc = neuronte_open_file(path, &net))) {
+                say(err, err_len, "cannot open CPU network %s (%d)", path, rc);
+                return -1;
+            }
+            n->tiles[i].cpu = net;
         }
         if (n->tiles[i].w * n->tiles[i].h > area)
             area = n->tiles[i].w * n->tiles[i].h;
@@ -851,7 +905,8 @@ void neuronte_npu_close(neuronte_npu *n)
         return;
     close_rknn(n);
     for (i = 0; i < n->ntiles; i++)
-        neuronte_close(n->tiles[i].cpu);
+        if (!n->tiles[i].cpu_borrowed)
+            neuronte_close((neuronte *)n->tiles[i].cpu);
     free(n->cpu_buf);
     free(n->blocks);
     free(n);
@@ -1156,7 +1211,7 @@ static int npu_exec(neuronte_npu *n, rknn_tensor_mem *mem, int count, float *out
         return rc;
     t4 = now_ns();
     if (n->asm_off) {
-        const rknn_tensor_attr *a = &n->out_attr;
+        const rknn_tensor_attr *a = &n->out_ix;
         const uint32_t *off = n->asm_off;
         size_t q;
         for (b = 0; b < count; b++) {
@@ -1185,7 +1240,7 @@ static int npu_exec(neuronte_npu *n, rknn_tensor_mem *mem, int count, float *out
             for (b = 0; b < count; b++) {
                 float *dst = out + (size_t)b * plane + (size_t)bk->y * n->cell_w + bk->x;
                 if (n->zero_copy) {
-                    const rknn_tensor_attr *a = &n->out_attr;
+                    const rknn_tensor_attr *a = &n->out_ix;
                     /* consecutive pixels of a block row are `step` elements apart */
                     size_t step = a->fmt == RKNN_TENSOR_NC1HWC2 ? a->dims[4]
                                   : a->fmt == RKNN_TENSOR_NHWC  ? a->dims[3]

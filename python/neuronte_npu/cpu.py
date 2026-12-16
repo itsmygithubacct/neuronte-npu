@@ -17,6 +17,9 @@ class Library:
         lib.neuronte_coverage.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
                                           ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
         lib.neuronte_coverage.restype = ctypes.c_int
+        for name in ("neuronte_route", "neuronte_untrained"):
+            fn = getattr(lib, name)
+            fn.argtypes, fn.restype = [ctypes.c_void_p, ctypes.c_uint32], ctypes.c_int
         lib.neuronte_close.argtypes = [ctypes.c_void_p]
         lib.neuronte_close.restype = None
         self.lib = lib
@@ -44,3 +47,14 @@ class Library:
         finally:
             for h in handles:
                 self.lib.neuronte_close(h)
+
+    def routes(self, net_path, scalars):
+        """[(member, untrained)] for each scalar, by the library's own router."""
+        h = ctypes.c_void_p()
+        rc = self.lib.neuronte_open_file(str(net_path).encode(), ctypes.byref(h))
+        if rc:
+            raise RuntimeError(f"neuronte_open_file({net_path}) failed: {rc}")
+        try:
+            return [(self.lib.neuronte_route(h, s), self.lib.neuronte_untrained(h, s)) for s in scalars]
+        finally:
+            self.lib.neuronte_close(h)

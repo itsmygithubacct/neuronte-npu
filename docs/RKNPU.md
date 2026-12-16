@@ -108,6 +108,11 @@ use the extra cores.
   assembles every glyph with one gather over the cell. A loop over blocks
   and rows was as fast for wide blocks but up to 1.3× slower overall for
   models with many narrow blocks, where the per-row overhead dominates.
+- **Check the native shape; the compiler picks it.** A `[1, 1, B, P]` output
+  usually comes back as `NC1HWC2` `[1, 1, B, P, 8]`, but for some sizes (9×18
+  cells with batch 23, for one) the compiler drops the final reshape and
+  reports `[1, 1, 1, B·P rounded up, 8]`. Indexing that by rows reads past
+  the buffer. The backend handles both and refuses any other shape.
 - **Non-cacheable memory.** `rknn_create_mem2` with
   `RKNN_FLAG_MEMORY_NON_CACHEABLE` gave a buffer on which `memset` raised
   SIGBUS (likely libc's cache-line zeroing, which non-cacheable memory does

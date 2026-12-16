@@ -20,6 +20,7 @@ extern "C" {
 #endif
 
 typedef struct neuronte_npu neuronte_npu;
+struct neuronte; /* a handle of the reference CPU library */
 
 enum neuronte_npu_backend {
     NEURONTE_NPU_RKNN = 1,         /* inference on the NPU */
@@ -55,6 +56,9 @@ struct neuronte_npu_options {
                               * pixels the CPU puts just past the threshold). 0 = the model's
                               * own margin (a "refine" line in its meta; none = off), > 0 =
                               * this margin, < 0 = off. */
+    const struct neuronte *cpu_net; /* when set, the CPU paths use this open handle for every tile
+                              * instead of opening the .nrt files; the caller keeps it open for
+                              * the life of the neuronte_npu and closes it */
 };
 
 /* How an open handle evaluates. */
@@ -105,6 +109,55 @@ int neuronte_npu_info(const neuronte_npu *n, struct neuronte_npu_info *info);
  * batch is padded: a launch always computes a full batch. */
 int neuronte_npu_coverage(neuronte_npu *n, const uint32_t *scalars, int count, float *out,
                           struct neuronte_npu_timing *timing);
+
+/* ---- a whole Neuronte file --------------------------------------------- */
+
+/* A set draws every character of one Neuronte file at one cell size. The
+ * exporter (neuronte_npu.export_set) compiles each member the NPU can draw
+ * and lists them in a .set file; the others (tiled, colour) are drawn by
+ * the reference library. Characters go to members through the library's own
+ * neuronte_route(), so a set draws what the file draws. */
+typedef struct neuronte_npu_set neuronte_npu_set;
+
+struct neuronte_npu_set_options {
+    const char *set_path;    /* required; the compiled models are beside it */
+    const char *net_path;    /* required: the weight file. Its SHA-256 must be the one the set was
+                              * compiled from, so stale models are refused, never drawn */
+    const char *runtime_lib; /* as in neuronte_npu_options, for every member */
+    int flags;
+    int core_mask;
+    float refine_margin;
+    int max_open;            /* most member models open at once; the least recently used is closed.
+                              * 0 = 16 */
+};
+
+/* What one neuronte_npu_set_coverage call did. */
+struct neuronte_npu_set_stats {
+    int npu_glyphs;     /* drawn by compiled members on the NPU */
+    int cpu_glyphs;     /* drawn by the CPU library: members marked cpu, or the whole set on the
+                         * CPU paths */
+    int launches;       /* NPU runs */
+    int refined;        /* NPU glyphs recomputed on the CPU (refine_margin) */
+    int opened;         /* member models opened during the call */
+    uint64_t total;     /* nanoseconds */
+};
+
+/* Opens the weights and the first compiled member. If the NPU cannot be
+ * used, fails, or with NEURONTE_NPU_ALLOW_FALLBACK draws the whole set on
+ * the CPU and says so in neuronte_npu_set_backend/_fallback_reason. */
+int neuronte_npu_set_open(const struct neuronte_npu_set_options *opt, neuronte_npu_set **out, char *reason,
+                          size_t reason_len);
+void neuronte_npu_set_close(neuronte_npu_set *s);
+int neuronte_npu_set_backend(const neuronte_npu_set *s);
+const char *neuronte_npu_set_fallback_reason(const neuronte_npu_set *s);
+int neuronte_npu_set_cell(const neuronte_npu_set *s, int *w, int *h);
+/* The member that draws `scalar`; *on_npu (may be NULL) tells whether it runs on the NPU. */
+int neuronte_npu_set_member(const neuronte_npu_set *s, uint32_t scalar, int *on_npu);
+
+/* Coverage for `count` scalars into out[count * cell_w * cell_h], in the
+ * order given, the values neuronte_coverage gives with automatic samples. */
+int neuronte_npu_set_coverage(neuronte_npu_set *s, const uint32_t *scalars, int count, float *out,
+                              struct neuronte_npu_set_stats *stats);
 
 #ifdef __cplusplus
 }

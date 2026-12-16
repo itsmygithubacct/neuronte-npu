@@ -12,8 +12,9 @@ one. The .meta text file tells the C backend how to build inputs and
 assemble outputs. Compilation uses RKNN-Toolkit2, float16 by default.
 
 --dtype w8a8 quantizes weights and activations to int8 (host layer-1 form
-only). Calibration data is the graph input for every scalar of the Braille
-block U+2800..U+28FF, the whole input domain of these models, in batches of
+only). Calibration data is the graph input for every character the model
+draws (here the Braille block U+2800..U+28FF; export_set.py passes each
+member's own characters), the whole input domain of these models, in batches of
 the model's batch size; its sha256 is recorded. Quantization error depends
 on the model: score every quantized model against the CPU before use, and
 give the backend a refine_margin above its largest error.
@@ -34,6 +35,7 @@ import tempfile
 from . import graph, layout as L, nrt
 
 META_VERSION = 1
+BRAILLE = range(L.BRAILLE_SPAN[0], L.BRAILLE_SPAN[1] + 1)
 
 
 def digest(path):
@@ -82,12 +84,12 @@ def members_of(manifest, case_name):
     return [data["models"][m] for m in case["members"]]
 
 
-def write_calibration(lay, batch, out_dir):
-    """Graph inputs for every Braille scalar, as .npy files and a dataset list.
-    Returns (dataset path, sha256 over the arrays in order)."""
+def write_calibration(lay, batch, out_dir, scalars=BRAILLE):
+    """Graph inputs for `scalars` (every character the model draws), as .npy
+    files and a dataset list. Returns (dataset path, sha256 over the arrays
+    in order)."""
     import numpy as np
-    first, last = L.BRAILLE_SPAN
-    scalars = list(range(first, last + 1))
+    scalars = list(scalars)
     out_dir.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256()
     lines = []
@@ -151,6 +153,55 @@ def compile_rknn(onnx_path, rknn_path, platform, level, log, dtype="fp16", algor
     return result
 
 
+def export(lay, batch, members, scalars, *, out_dir, grouped=True, l1="host", pool="avg", platform="rk3588",
+           dtype="fp16", quant_algorithm="normal", refine=0.0, sim=False, onnx_only=False, optimization_level=3):
+    """Write one layout's ONNX, .meta, sidecar and compiled .rknn files, and
+    return the record. `members` names each tile's weight file and sha256;
+    `scalars` are the characters the model draws (calibration and sim check)."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    stem = f"{lay.name}-{lay.cell_w}x{lay.cell_h}-b{batch}-{'g' if grouped else 'd'}-{l1}"
+    if pool != "avg":
+        stem += f"-p{pool}"
+    if dtype != "fp16":
+        stem += f"-{dtype}-{quant_algorithm}"
+    onnx_path = out / f"{stem}.onnx"
+    onnx_path.write_bytes(graph.build(lay, batch, grouped, l1, pool).SerializeToString())
+    pos_file = l1_file = None
+    if l1 in graph.POS_INPUTS:
+        pos_file = f"{stem}.pos"
+        graph.position_constant(lay).astype("<f4").tofile(out / pos_file)
+    if l1 == "host":
+        l1_file = f"{stem}.l1"
+        with open(out / l1_file, "wb") as f:
+            for a in graph.host_layer1(lay):
+                f.write(a.astype("<f4").tobytes())
+    write_meta(out / f"{stem}.meta", lay, batch, grouped, members, pos_file, l1_file, refine)
+    calib_sha = check = None
+    if not onnx_only:
+        with tempfile.TemporaryDirectory(prefix=f".{stem}.calib-", dir=out) as tmp:
+            dataset = None
+            if dtype != "fp16" or sim:  # inputs are large; only their sha256 is kept
+                dataset, calib_sha = write_calibration(lay, batch, Path(tmp), scalars)
+            check = compile_rknn(onnx_path, out / f"{stem}.rknn", platform, optimization_level, sys.stderr, dtype,
+                                 quant_algorithm, dataset, lay if sim else None)
+    record = {"stem": stem, "layout": lay.describe(), "batch": batch, "conv": "grouped" if grouped else "dense",
+              "platform": platform, "l1": l1, "pool": pool, "dtype": dtype, "refine": refine,
+              "optimization_level": optimization_level, "toolkit": toolkit_version(),
+              "onnx_sha256": digest(onnx_path), "meta_sha256": digest(out / f"{stem}.meta")}
+    if dtype != "fp16":
+        record.update(quant_algorithm=quant_algorithm, calibration=f"{len(scalars)} characters, host_input",
+                      calibration_sha256=calib_sha)
+    record.update(check or {})
+    if pos_file:
+        record["pos_sha256"] = digest(out / pos_file)
+    if l1_file:
+        record["l1_sha256"] = digest(out / l1_file)
+    if not onnx_only:
+        record["rknn_sha256"] = digest(out / f"{stem}.rknn")
+    return record
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--manifest", required=True)
@@ -180,58 +231,13 @@ def main(argv=None):
     w, h = map(int, args.cell.lower().split("x"))
     if not 1 <= args.batch <= 4096:
         raise SystemExit("batch must be 1..4096")
-    lay = L.from_manifest(args.manifest, args.case, w, h, args.samples)
-    grouped = not args.dense
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    stem = f"{args.case}-{w}x{h}-b{args.batch}-{'g' if grouped else 'd'}-{args.l1}"
-    if args.pool != "avg":
-        stem += f"-p{args.pool}"
-    if args.dtype != "fp16":
-        stem += f"-{args.dtype}-{args.quant_algorithm}"
-    model = graph.build(lay, args.batch, grouped, args.l1, args.pool)
-    onnx_path = out / f"{stem}.onnx"
-    onnx_path.write_bytes(model.SerializeToString())
-    pos_file = None
-    if args.l1 in graph.POS_INPUTS:
-        pos_file = f"{stem}.pos"
-        graph.position_constant(lay).astype("<f4").tofile(out / pos_file)
-    l1_file = None
-    if args.l1 == "host":
-        l1_file = f"{stem}.l1"
-        w, b, p = graph.host_layer1(lay)
-        with open(out / l1_file, "wb") as f:
-            for a in (w, b, p):
-                f.write(a.astype("<f4").tobytes())
-    write_meta(out / f"{stem}.meta", lay, args.batch, grouped, members_of(args.manifest, args.case), pos_file,
-               l1_file, args.refine)
-    calib_sha = check = None
     if args.sim_check and args.l1 != "host":
         raise SystemExit("--sim-check supports the host layer-1 form")
-    if not args.onnx_only:
-        with tempfile.TemporaryDirectory(prefix=f".{stem}.calib-", dir=out) as tmp:
-            dataset = None
-            if args.dtype != "fp16" or args.sim_check:  # inputs are large; only their sha256 is kept
-                dataset, calib_sha = write_calibration(lay, args.batch, Path(tmp))
-            check = compile_rknn(onnx_path, out / f"{stem}.rknn", args.platform, args.optimization_level,
-                                 sys.stderr, args.dtype, args.quant_algorithm, dataset,
-                                 lay if args.sim_check else None)
-    record = {"stem": stem, "layout": lay.describe(), "batch": args.batch, "conv": "grouped" if grouped else "dense",
-              "platform": args.platform, "l1": args.l1, "pool": args.pool, "dtype": args.dtype, "refine": args.refine,
-              "optimization_level": args.optimization_level,
-              "toolkit": toolkit_version(), "onnx_sha256": digest(onnx_path),
-              "meta_sha256": digest(out / f"{stem}.meta")}
-    if args.dtype != "fp16":
-        record.update(quant_algorithm=args.quant_algorithm, calibration="U+2800..U+28FF host_input",
-                      calibration_sha256=calib_sha)
-    if check:
-        record.update(check)
-    if pos_file:
-        record["pos_sha256"] = digest(out / pos_file)
-    if l1_file:
-        record["l1_sha256"] = digest(out / l1_file)
-    if not args.onnx_only:
-        record["rknn_sha256"] = digest(out / f"{stem}.rknn")
+    lay = L.from_manifest(args.manifest, args.case, w, h, args.samples)
+    record = export(lay, args.batch, members_of(args.manifest, args.case), BRAILLE, out_dir=args.out,
+                    grouped=not args.dense, l1=args.l1, pool=args.pool, platform=args.platform, dtype=args.dtype,
+                    quant_algorithm=args.quant_algorithm, refine=args.refine, sim=args.sim_check,
+                    onnx_only=args.onnx_only, optimization_level=args.optimization_level)
     print(json.dumps(record))
 
 
